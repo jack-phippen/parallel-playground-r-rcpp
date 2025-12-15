@@ -10,7 +10,7 @@ using namespace Rcpp;
 //[[Rcpp::depends(RcppThread)]]
 
 //[[Rcpp::export]]
-Rcpp::List simulate_monopoly(std::vector<std::string> player_names,
+Rcpp::List simulate_monopoly_cpp(std::vector<std::string> player_names,
                              std::string filename,
                              unsigned int seed){
   GameStats results;
@@ -35,7 +35,7 @@ Rcpp::List simulate_monopoly(std::vector<std::string> player_names,
 }
 
 //[[Rcpp::export]]
-Rcpp::List simulate_monopoly_parallel(int n_games,
+Rcpp::List simulate_monopoly_parallel_cpp(int n_games,
                              int n_threads,
                              std::string filename,
                              std::vector<std::string> player_names){
