@@ -1,0 +1,411 @@
+\documentclass[
+]{jss}
+
+%% recommended packages
+\usepackage{orcidlink,thumbpdf,lmodern}
+
+\usepackage[utf8]{inputenc}
+
+\author{
+Jackson Phippen\\Colorado State University
+}
+\title{An Introduction to Parallelizing C++ Code}
+
+\Plainauthor{Jackson Phippen}
+\Shorttitle{Parallelizing C++ Code}
+
+
+\Abstract{
+There are many options for parallelizing code in R, as several packages
+designed to parallelize base R code exist. However, as demonstrated in
+STAT 600, computationally intensive functions are often more efficiently
+implemented in lower-level languages such as C++ or Fortran and called
+from R through wrappers like Rcpp. Parallelizing these routines using
+base R methods is straightforward and sufficient for many statistical
+applications. A key limitation is that many of these R parallelization
+packages require lower-level code (such as Rcpp functions) to execute on
+a single thread or core. While this constraint is acceptable for many
+problems, it becomes restrictive for complex sampling algorithms---such
+as parallel tempering Markov chain Monte Carlo (MCMC)---where multiple
+chains must run in parallel and periodically exchange information about
+their respective stationary distributions to explore the desired complex
+posterior distribution effectively. Implementing this kind of
+``across-core'' communication is difficult using standard R
+parallelization tools but can be more naturally handled in C++. This
+STAT 600 project aims to explore and clarify how to achieve true
+parallelization within Rcpp (and consequently, C++), addressing
+challenges related to memory allocation and communication between R's
+single-threaded interpreter and the resulting Rcpp multi-threaded
+environment.
+}
+
+\Keywords{\proglang{C++}, \proglang{R}, mcmc, parallel, thread, monopoly}
+\Plainkeywords{C++, R, mcmc, parallel, thread, monopoly}
+
+%% publication information
+%% \Volume{50}
+%% \Issue{9}
+%% \Month{June}
+%% \Year{2012}
+%% \Submitdate{}
+%% \Acceptdate{2012-06-04}
+
+\Address{
+    Jackson Phippen\\
+    Colorado State University\\
+    Department of Statistics,\\
+Colorado State University\\
+  E-mail: \email{jackson.phippen@colostate.edu}\\
+  URL: \url{https://github.com/jack-phippen}\\~\\
+  }
+
+
+% tightlist command for lists without linebreak
+\providecommand{\tightlist}{%
+  \setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}
+
+
+
+
+\usepackage{amsmath} \usepackage{float} \usepackage{listings}
+
+\begin{document}
+
+
+
+\section{Introduction}\label{introduction}
+
+Parallelization is a important tool in modern statistical workflows,
+particularly for simulation-based methods such as Monte Carlo
+experiments and Markov chain Monte Carlo (MCMC). In R, many
+parallelizaton frameworks exist and are sufficient for a wide range of
+applications. However, computationally intensive routines are often more
+efficiently implemented in a lower-level language like C++ and accessed
+via R-friendly wrappers like Rcpp. While this approach can yield
+substantial performance gains, it also introduces practical challenges
+when attempting to parallelize C++ code that is called from R.
+
+Two primary obstacles arise in this setting. First, parallel execution
+in C++ requires careful management of memory allocation and data
+ownership to avoid race conditions and unintended side effects across
+threads. Second, R's interpreter is single-threaded, which complicates
+communication between R and a multi-threaded C++ environment and can
+lead to instability if not handled correctly. Together these issues make
+it difficult for practitioners to implement truly parallel algorithms in
+Rcpp.
+
+This paper addresses these challenges from a practitioner's perspective
+using concrete design patterns and examples. We will illustrate how
+object-oriented programming in C++ can be used to manage thread-local
+state and memory ownership, and how \textbf{RcppThread} supports safe
+communication between R and parallel C++ code. These ideas are
+demonstrated through a Monte Carlo simulation of Monopoly and a
+simplified parallel tempering MCMC algorithm.
+
+\section{Design Challenges in Parallelizing C++ from
+R}\label{design-challenges-in-parallelizing-c-from-r}
+
+\subsection{Memory Allocation and State
+Ownership}\label{memory-allocation-and-state-ownership}
+
+In single-threaded C++ programs, memory allocation is straightforward,
+as operations execute sequentially and data ownership is clear. In
+contrast, parallelized code requires explicit management of how memory
+is allocated, shared, and accessed across threads. Because C++ provides
+direct control over memory---unlike higher-level languages such as R or
+Python---it enables efficient computation but also increases the risk of
+memory-related errors. When multiple threads access or modify the same
+memory region without proper synchronization or protection, issues such
+as data races, dangling pointers, and memory leaks can occur.
+
+A common strategy for managing these risks is to enforce clear ownership
+and isolation of the thread-local state. In this work, I utilize an
+object-oriented design in which all thread-local states are encapsulated
+within class objects. By assigning each thread exclusive ownership of
+its own object, parallelization can proceed without shared memory or
+explicit synchronization. This approach simplifies reasoning about
+correctness and provides a practical alternative to more complex
+parallel frameworks when implementing simulation-based algorithms.
+
+\subsection{Communicating with R via
+RcppThread}\label{communicating-with-r-via-rcppthread}
+
+In addition to memory management, interfacing a multi-threaded C++
+environment with R introduces further challenges, as R's interpreter is
+single threaded. Direct interaction with the R API from worker threads
+is unsafe and can result in undefined behavior or crashes. As a
+consequence common tasks such as checking for user interruptions or
+printing progress messages are not generally possible within parallel
+C++ code invoked through Rcpp (Nagler, 2021).
+
+Thankfully, the \textbf{RcppThread} package makes it possible to safely
+print from and interrupt multi-threaded C++ code by providing controlled
+mechanisms for communication between parallel C++ code and R's main
+thread. In particular \textbf{RcppThread} achieves this by wrapping the
+\proglang{std::thread} library to make it R friendly and periodically
+syncs worker threads to the main thread and the R interpreter.
+Importantly, \textbf{RcppThread} does not make the full R API
+thread-safe; rather it provides a minimal and well-defined interface for
+interaction. In this work, RcppThread is used exclusively for these
+limited communication tasks, while all computation logic remains
+isolated within the C++ environment.
+
+\section{Methods/Examples}\label{methodsexamples}
+
+\subsection{Example 1: Monopoly
+Simulation}\label{example-1-monopoly-simulation}
+
+To gain an edge in Monopoly, it is useful to understand the probability
+of players landing on each space during their turns. Conveniently, the
+board game can be formalized as an irreducible Markov chain with a
+finite (periodic) state space, guaranteeing the existence of a
+stationary distribution (Durrett, 2016, Th. 1.23). In this example, we
+will approach the problem through Monte Carlo simulation to empirically
+approximate these probabilities.
+
+This simulation is structured using an object oriented approach to
+enforce clear ownership of simulation state. Three classes are defined:
+a board class, which tracks landing frequencies and board structure; a
+player class, which governs player movement following dice rolls; and a
+game class, which managaes overall game logic, including turn
+progression and card effects. Each simulation runs own its own thread,
+ensuring that all state remain local to the thread--making
+parallelization easy to accomplish.
+
+\begin{CodeChunk}
+\begin{figure}[h]
+
+{\centering \includegraphics{../figures/Monopoly Class Structure-Parallelized} 
+
+}
+
+\caption[Monopoly Object Visualization and Parallelization Location]{Monopoly Object Visualization and Parallelization Location}\label{fig:unnamed-chunk-1}
+\end{figure}
+\end{CodeChunk}
+
+Parallelization is achieved by assigning each thread an independent game
+instance and running multiple simulations concurrently via
+\proglang{RcppThread::parallelFor}. Because each thread owns its
+complete simulation state, no shared memory or synchronization is
+required. This design makes this simulation an example of an
+`embarrassingly parallel workload,' allowing efficient scaling across
+cores with minimal overhead.
+
+All results presented are based on 100,000 simulated games, each
+consisting of 100 rounds with four players. A round is defined as the
+completion of one turn by each player. Finally, trading and buying
+properties were not implemented, but could be considered in a future
+extension of this example.
+
+Figure 2 shows the estimated long-run landing probabilities for each
+board position. Consistent with previous analysis, Jail is expected to
+be landed on the most with a long-run frequency of 6.805\%. This result
+aligns with values reported by Fry and Oleron (2017) who report a
+theoretical result of 6.3\%. Minor discrepancies may be attributed to
+differences in rule implementations and board versions.
+
+\begin{CodeChunk}
+\begin{figure}[h]
+
+{\centering \includegraphics{../figures/monopoly_landings} 
+
+}
+
+\caption[Long Run Frequencies of End of Turn Landings]{Long Run Frequencies of End of Turn Landings}\label{fig:unnamed-chunk-2}
+\end{figure}
+\end{CodeChunk}
+
+To evaluate performance, the same simulation was also implemented in R
+via the R6 package, as the class implementation in this package is most
+similar to C++'s. Table 1 compares average run times per game across
+implementations. The C++ implementation achieves substantial speedups,
+requiring 5.4 seconds to simulate 100,000 in parallel, compared to
+roughly 502 seconds (\(\sim 8\) min.) seconds for the R simulation.
+
+\begin{table}[h]
+    \centering
+    \caption{Average Monopoly Simulation Run Times Across R and C++}
+    \label{tab:monopoly_parallel_runtimes}
+    \begin{tabular}{l c}
+    \hline
+    \textbf{Language} & \textbf{Avg. Run Time per Game (s)} \\
+    \hline
+    R  & 0.046329 (SD: 0.00765) \\
+    C++ & 8.1e-05 (SD: 1.5e-05)\\
+    \hline
+    \end{tabular}
+    \end{table}
+
+\subsection{Example 2: A Simulated Parallel Tempering
+Algorithm}\label{example-2-a-simulated-parallel-tempering-algorithm}
+
+The Monopoly simulation provides a straightforward setting in which
+parallelization could be implemented with minimal overhead (i.e.~only
+games are parallelized). Next, let's consider a situation where
+parallelization is desired, but requires careful coordination. Parallel
+Tempering MCMC algorithms are utilized to sample complex posterior
+distributions by running several chains in parallel and coordinating
+swaps of state spaces to explore the posterior (the idea being that
+chains with different temperatures are able to help the coldest chain
+explore the posterior by jumping out of local maxima). For this example,
+we will consider chains running in parallel, and allow them to share
+information, but we will not have them follow a temperature schedule.
+This means that swaps will always be accepted as swapped values come
+from the same stationary distribution.
+
+For implementation sake, consider the following mixture model taken from
+Givens, Hoeting's \textit{Computational Statistics} (2nd Edition)
+Example 7.2: \begin{align*}
+        Y_i &\stackrel{\text{iid}}{\sim} \delta \text{Normal}(7,0.5^2) + (1-\delta)\text{Normal}(10,0.5^2)\\
+        \delta &\sim \text{Unif}(0,1).
+    \end{align*}
+
+Here, we want to learn the posterior distribution of \(\delta\), and we
+will do so via a threaded MCMC algorithm. This algorithm will consist of
+a sampler class and a chain class. The chain class will run it's own
+MCMC by proposing values via the prior and accept values with
+probability \(\min\left\{R(\delta^{(t)},\delta^*),1\right\}\) with
+Metropolis-Hastings Ratio equal to \begin{align}
+R(\delta^{(t)},\delta^*) = 
+\frac{p(\delta^*|\boldsymbol{y})\times p(\delta^{(t)})}
+{p(\delta^{(t)}|\boldsymbol{y})\times p(\delta^*)}
+=\frac{p(\boldsymbol{y}|\delta^*)}{p(\boldsymbol{y}|\delta^{(t)})}.
+\end{align}
+
+The sampler class will be responsible for spawning chains, running them
+in parallel until they've reached their stationary distribution, and
+facilitating swaps every 100 iterations. Note, chains will always swap,
+but chains are randomly selected to share information. This algorithm
+can be seen in figure 3. The stop lights indicate when parallelization
+begins and stops for swaps. (Note: Upon time of this writing, it dawns
+on me that the sampler class is most likely not necessary as we only
+need one sampler object or global function that would accomplish this
+alogrithm; however, that is how I chose to implement.)
+
+\begin{CodeChunk}
+\begin{figure}[h]
+
+{\centering \includegraphics{../figures/Threaded MCMC Algo} 
+
+}
+
+\caption[Threaded MCMC Algorithm Visualization]{Threaded MCMC Algorithm Visualization}\label{fig:unnamed-chunk-3}
+\end{figure}
+\end{CodeChunk}
+
+The following pseudo code implements this swap algorithm.
+
+\begin{lstlisting}[language==C++]
+RcppThread::ThreadPool pool(n_chains)
+for (int b = 0; b<blocks;b++){
+    RcppThread::checkUserInterrupt();
+    
+    // Parallel MCMC update
+    for (int i = 0; i < n_chains; i++) {
+        pool.push([&, i] { chains[i].run(100); });
+    }
+    pool.join();
+    global_iter += 100;
+  
+    // Swap step
+    if (global_iter >= burn_in) {
+        perform_swaps(global_iter);
+    }
+    pool.join();
+    }
+\end{lstlisting}
+
+Visually, here is what the swap looks like. Note the swap occurs at
+iteration 1100.
+
+\begin{CodeChunk}
+\begin{figure}[h]
+
+{\centering \includegraphics{../figures/zoomed_in} 
+
+}
+
+\caption[Zoomed in traceplot showing a state swap between two parallel chains following burn-in]{Zoomed in traceplot showing a state swap between two parallel chains following burn-in}\label{fig:unnamed-chunk-4}
+\end{figure}
+\end{CodeChunk}
+
+Finally, in comparison to the author's original MCMC given in the text,
+I utilize their code and a single-threaded C++ implementation of their
+code to compare my threaded MCMC against. The results in this table were
+generated by simulating 100 chains ran for 10,000 iterations each. Note,
+the first 1,000 iterations of each chain were discarded as a burn-in.
+While the threaded MCMC is swapping values every 100 iterations because
+the values come from the same stationary distribution of the chain,
+these chains can still be considered as independent chains. What makes
+them unique to a typical MCMC algorithm is that they are able to explore
+the posterior distribution a bit faster due to the swaps. In a true
+parallel tempering situation, to compute the Gelman Rubin statistic,
+we'd only be able to compare the chains with the same temperature to
+each other as they only share the same stationary distribution with
+chains of identical temperature.
+
+\begin{table}[h]
+    \centering
+    \caption{Comparison of Runtimes (sec), Acceptance Ratios, and Gelman-Rubin Statistics}
+    \label{tab:mcmc_comp}
+    \begin{tabular}{l c c c c}
+    \hline
+    \textbf{Method} & \textbf{Overall Runtime} & \textbf{Avg. AR (SD)} &\textbf{GR} \\
+    \hline
+    Author's Code  & 91.03 secs.& 0.1142 (0.0043) & 1.0005 \\
+    Simple C++ & 92.67 secs. & 0.1431 (0.0038) & 1.0006\\
+    Threaded C++ & 10.64 secs. & 0.1451(0.0036) & 1.0004\\
+    \hline
+    \end{tabular}
+\end{table}
+
+As is shown in table 2, the major improvement of this threaded MCMC
+example is the increase in computation time as it able to compute swaps
+between 100 chains in 10 seconds. The other methods were still fast,
+generating 100 chains in about 90 seconds without parallelization. The
+acceptance ratios are most likely low due to the fact that we are not
+considering previous chain locations when proposing new values, so a
+future addition to this example could further test with a different
+proposal function. Finally, the Gelman-Rubin Statistic shows that the
+within chain variance and between chain variance of the chains are
+identical, implying convergence over the chains.
+
+\section{Conclusion}\label{conclusion}
+
+In conclusion, parallelizing C++ code is difficult because we must
+consider memory allocation and state ownership along with getting R's
+single-threaded interpreter to communicate with a multi-threaded
+environment. An easy solution to the first problem is to enforce clear
+ownership and isolation of thread-local states by implementing an object
+oriented design. Having each thread work on its own class object allows
+parallelization to proceed without shared memory or need for explicit
+synchronization. Finally, the package \textbf{RcppThread} allows the
+user to interface their R terminal with a multi-threaded C++
+environment. This package facilitates printing from child threads to the
+R terminal and allows for user interruption of code without aborting the
+R session. The strategies presented in this paper are most effective for
+simulation-based methods where computation can be cleanly encapsulated
+and parallel execution outweighs coordination overhead. Code, slides,
+and this write-up can be accessed on GitHub at:
+\url{https://github.com/jack-phippen/parallel-playground-r-rcpp}
+
+\section{References}\label{references}
+
+Durrett, R. (2016). Markov Chains. In Essential of Stochastic Processes
+(3rd ed., pp.~1--78). essay, Springer International Publishing.
+
+Fry, H., \& Evans, T. O. (2017). Chapter 10: How to win at Monopoly. In
+\textit{The Indisputable Existence of Santa Claus: The Mathematics of Christmas}
+(pp.~126--142). essay, Overlook Press.
+
+Givens, G. H., \& Hoeting, J. A. (2013). Chapter 7: Markov Chain Monte
+Carlo. In \textit{Computational Statistics} (2nd ed., pp.~201--235).
+essay, Wiley.
+
+Nagler, T. (2021). R-friendly multi-threading in C++. Journal of
+Statistical Software, 97. \url{https://doi.org/10.18637/jss.v097.c01}
+
+
+
+
+\end{document}
